@@ -108,6 +108,8 @@ const RECONNECT_DELAY_MS = 5000;
 const PENDING_QUESTIONS_MAX = 64;
 /** How long a photo waits for its HD copy, which usually follows about a second later. */
 const HD_COPY_WAIT_MS = 5000;
+/** How long shutdown waits for photos that are still downloading. */
+const PHOTO_DRAIN_MS = 5000;
 const PASSED_PHOTOS_MAX = 256;
 /**
  * Inbound media rides to the host as base64 in the message row, so it is capped
@@ -1268,7 +1270,10 @@ registerChannelAdapter('whatsapp', {
         shuttingDown = true;
         // WhatsApp will not send these photos again
         for (const release of heldPhotos.values()) void release();
-        await Promise.all(passedPhotos.values());
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise((resolve) => (timer = setTimeout(resolve, PHOTO_DRAIN_MS)));
+        await Promise.race([Promise.all(passedPhotos.values()), timeout]);
+        clearTimeout(timer);
         connected = false;
         sock?.end(undefined);
         log.info('WhatsApp adapter shut down');

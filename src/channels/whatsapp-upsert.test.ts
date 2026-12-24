@@ -410,6 +410,19 @@ describe('a photo sent in HD', () => {
     expect(received().slice(1)).toEqual([['downloading', 'look', 'downloading']]);
   });
 
+  it('shuts down after 5 seconds when a photo download is stuck', async () => {
+    let finish = () => {};
+    fixture.download.mockImplementationOnce(() => new Promise((resolve) => (finish = () => resolve(Buffer.from('')))));
+    await receive(normalCopy());
+    let stopped = false;
+    void adapter.teardown().then(() => (stopped = true));
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(stopped).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(stopped).toBe(true);
+    finish();
+  });
+
   it('sends a photo that is still waiting when the adapter shuts down', async () => {
     await receive(normalCopy());
     await adapter.teardown();
