@@ -106,6 +106,9 @@ const GROUP_METADATA_CACHE_TTL_MS = 60_000; // 1 min for outbound sends
 const SENT_MESSAGE_CACHE_MAX = 256;
 const RECONNECT_DELAY_MS = 5000;
 const PENDING_QUESTIONS_MAX = 64;
+/** How long a photo waits for its HD copy, which usually follows about a second later. */
+const HD_COPY_WAIT_MS = 5000;
+const PASSED_PHOTOS_MAX = 256;
 /**
  * Inbound media rides to the host as base64 in the message row, so it is capped
  * (as iMessage caps inline media). Larger files get the "could not be downloaded" note.
@@ -386,6 +389,28 @@ export function appendMediaFailureNote(content: string, failures: string[]): str
   return content ? `${content}\n${note}` : note;
 }
 
+/** True when a photo is the normal copy of one sent in HD: its HD copy follows. */
+function expectsHdCopy(normalized: proto.IMessage): boolean {
+  return normalized.imageMessage?.contextInfo?.pairedMediaType === proto.ContextInfo.PairedMediaType.SD_IMAGE_PARENT;
+}
+
+/** The id of the normal copy when a message is the HD copy of a photo. */
+function hdPhotoParentId(msg: WAMessage, normalized: proto.IMessage): string | undefined {
+  // Beside the wrapper the photo came in, or next to the photo itself
+  const link = msg.message?.messageContextInfo?.messageAssociation ?? normalized.messageContextInfo?.messageAssociation;
+  if (link?.associationType !== proto.MessageAssociation.AssociationType.HD_IMAGE_DUAL_UPLOAD) return undefined;
+  return link.parentMessageKey?.id ?? undefined;
+}
+
+/**
+ * One key for both copies of a photo. The chat and sender come from the message
+ * itself, so nobody can replace or suppress a photo of someone else by naming its id.
+ */
+function photoKey(msg: WAMessage, normalized: proto.IMessage): string {
+  const id = hdPhotoParentId(msg, normalized) ?? msg.key.id;
+  return [msg.key.remoteJid, msg.key.participant ?? '', id].join('|');
+}
+
 /** An inbound attachment for the host to stage; see downloadInboundMedia. */
 type InboundAttachment = {
   type: string;
@@ -497,6 +522,11 @@ registerChannelAdapter('whatsapp', {
     // Pending questions: chatJid → { questionId, options }
     // User replies with /approve, /reject, etc. to answer
     const pendingQuestions = new Map<string, PendingQuestion>();
+
+    // HD photos (see pairHdPhoto), keyed by photoKey: photos waiting for their HD
+    // copy, with the function that lets each one go, and photos already passed on.
+    const heldPhotos = new Map<string, (hdCopy?: WAMessage) => Promise<void>>();
+    const passedPhotos = new Set<string>();
 
     // Group sync tracking
     let lastGroupSync = 0;
@@ -698,6 +728,48 @@ registerChannelAdapter('whatsapp', {
         }
       }
       return { attachments: results, failures };
+    }
+
+    /**
+     * A photo sent in HD arrives as two messages: the normal copy, then the HD copy
+     * with its own id and the same caption. Hold the first until the second is here,
+     * so the host gets one message. Without an HD copy in time, the normal one goes
+     * alone and a late HD copy is skipped.
+     *
+     * Returns true when the caller must not pass `msg` on: it is held, it completed a
+     * held photo, or the host already has that photo.
+     */
+    async function pairHdPhoto(
+      msg: WAMessage,
+      normalized: proto.IMessage,
+      passOn: (hdCopy?: WAMessage) => Promise<void>,
+    ): Promise<boolean> {
+      if (!normalized.imageMessage || !msg.key.id) return false;
+      const isHdCopy = hdPhotoParentId(msg, normalized) !== undefined;
+      const key = photoKey(msg, normalized);
+
+      const release = heldPhotos.get(key);
+      if (isHdCopy && release) {
+        await release(msg);
+        return true;
+      }
+      if (passedPhotos.has(key)) {
+        log.info('Skipped a second copy of a photo', { msgId: msg.key.id, isHdCopy });
+        return true;
+      }
+      passedPhotos.add(key);
+      if (passedPhotos.size > PASSED_PHOTOS_MAX) passedPhotos.delete(passedPhotos.values().next().value!);
+
+      // Baileys drops the link from the HD copy of a photo sent from the account's
+      // own phone (WhiskeySockets/Baileys#2981), so waiting for it is no use.
+      if (isHdCopy || msg.key.fromMe || !expectsHdCopy(normalized)) return false;
+      const timer = setTimeout(() => void heldPhotos.get(key)?.(), HD_COPY_WAIT_MS);
+      heldPhotos.set(key, (hdCopy) => {
+        clearTimeout(timer);
+        heldPhotos.delete(key);
+        return passOn(hdCopy);
+      });
+      return true;
     }
 
     async function sendRawMessage(jid: string, text: string, mentions?: string[]): Promise<string | undefined> {
@@ -902,8 +974,8 @@ registerChannelAdapter('whatsapp', {
         }
       });
 
-      // Inbound messages
-      sock.ev.on('messages.upsert', async ({ messages }) => {
+      // Inbound messages. `released` is set for a photo let go by pairHdPhoto.
+      const receiveMessages = async (messages: WAMessage[], released?: { hdCopy?: WAMessage }): Promise<void> => {
         for (const msg of messages) {
           try {
             if (!msg.message) continue;
@@ -911,6 +983,8 @@ registerChannelAdapter('whatsapp', {
             if (!normalized) continue;
             const rawJid = msg.key.remoteJid;
             if (!rawJid || rawJid === 'status@broadcast') continue;
+            if (!released && (await pairHdPhoto(msg, normalized, (hdCopy) => receiveMessages([msg], { hdCopy }))))
+              continue;
 
             // Translate LID → phone JID using v7's alt JID from extractAddressingContext
             const chatJid = await translateJid(rawJid, msg.key.remoteJidAlt);
@@ -933,7 +1007,15 @@ registerChannelAdapter('whatsapp', {
             content = rewriteBotLidMention(content, WHATSAPP_SHARED, botLidUser, ASSISTANT_NAME);
 
             // Download media attachments (images, video, audio, documents)
-            const { attachments, failures } = await downloadInboundMedia(msg, normalized);
+            const hdCopy = released?.hdCopy;
+            let media = await downloadInboundMedia(
+              hdCopy ?? msg,
+              hdCopy ? normalizeMessageContent(hdCopy.message) : normalized,
+            );
+            if (hdCopy && media.attachments.length === 0) media = await downloadInboundMedia(msg, normalized);
+            const { attachments, failures } = media;
+            // The other copy may still download, so do not skip it.
+            if (normalized.imageMessage && attachments.length === 0) passedPhotos.delete(photoKey(msg, normalized));
 
             // Skip empty protocol messages: no text, no downloaded
             // attachments, and no failed downloads to report.
@@ -1040,7 +1122,8 @@ registerChannelAdapter('whatsapp', {
             });
           }
         }
-      });
+      };
+      sock.ev.on('messages.upsert', ({ messages }) => receiveMessages(messages));
     }
 
     // --- ChannelAdapter implementation ---
@@ -1159,6 +1242,8 @@ registerChannelAdapter('whatsapp', {
       },
 
       async teardown() {
+        // WhatsApp will not send these again
+        await Promise.all([...heldPhotos.values()].map((release) => release()));
         shuttingDown = true;
         connected = false;
         sock?.end(undefined);
