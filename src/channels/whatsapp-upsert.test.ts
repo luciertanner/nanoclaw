@@ -214,6 +214,18 @@ describe('a photo sent in HD', () => {
     },
   });
   type Photo = ReturnType<typeof normalCopy> | ReturnType<typeof hdCopy>;
+  /** Asks a question in the chat that the caption /look answers. */
+  const ask = (questionId: string) =>
+    adapter.deliver('c@g.us', null, {
+      kind: 'chat-sdk',
+      content: {
+        type: 'ask_question',
+        questionId,
+        title: 'Approve',
+        question: 'Allow?',
+        options: [{ label: 'Look', value: 'look', selectedLabel: 'Looked' }],
+      },
+    });
 
   const onInbound = vi.fn<ChannelSetup['onInbound']>();
   const onAction = vi.fn(async () => 'accepted');
@@ -302,6 +314,35 @@ describe('a photo sent in HD', () => {
     ]);
   });
 
+  it.each([
+    ['skips the HD copy', 'works', [['normal', 'look', 'normal']]],
+    [
+      'sends the HD copy',
+      'fails',
+      [
+        ['normal', 'look\n[image could not be downloaded]'],
+        ['normal-hd', 'look', 'normal-hd'],
+      ],
+    ],
+  ])('%s that came during a normal download that %s', async (_, outcome, expected) => {
+    let finish = () => {};
+    fixture.download.mockImplementationOnce(
+      () =>
+        new Promise((resolve, reject) => {
+          finish = () => (outcome === 'works' ? resolve(Buffer.from('normal')) : reject(new Error('expired')));
+        }),
+    );
+    await receive(normalCopy());
+    await vi.advanceTimersByTimeAsync(5000);
+    const hd = receive(hdCopy());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(received()).toEqual([]);
+    finish();
+    await hd;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(received()).toEqual(expected);
+  });
+
   it('does not pair photos of another chat or sender, whatever id they name', async () => {
     await receive(
       normalCopy(),
@@ -317,22 +358,56 @@ describe('a photo sent in HD', () => {
   });
 
   it('answers a pending question once, with nothing left for the agent', async () => {
-    await adapter.deliver('c@g.us', null, {
-      kind: 'chat-sdk',
-      content: {
-        type: 'ask_question',
-        questionId: 'q',
-        title: 'Approve',
-        question: 'Allow?',
-        options: [{ label: 'Look', value: 'look', selectedLabel: 'Looked' }],
-      },
-    });
+    await ask('q');
     const [normal, hd] = [normalCopy(), hdCopy()];
     normal.message.imageMessage.caption = '/look';
     hd.message.associatedChildMessage.message.imageMessage.caption = '/look';
     await receive(normal, hd);
     expect(onAction).toHaveBeenCalledTimes(1);
     expect(received()).toEqual([]);
+  });
+
+  it('answers the question that was pending when the photo came, not a newer one', async () => {
+    const normal = normalCopy();
+    normal.message.imageMessage.caption = '/look';
+    await ask('first');
+    await receive(normal);
+    await ask('second');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(onAction.mock.calls).toEqual([['first', 'look', chat.participant]]);
+
+    // The newer question is still open.
+    await receive({ ...normal, key: { ...chat, id: 'later' } });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(onAction.mock.calls.slice(1)).toEqual([['second', 'look', chat.participant]]);
+    expect(received()).toEqual([]);
+  });
+
+  it('does not answer a question that was asked after the photo came', async () => {
+    const normal = normalCopy();
+    normal.message.imageMessage.caption = '/look';
+    await receive(normal);
+    await ask('later');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(onAction).not.toHaveBeenCalled();
+    expect(received()).toEqual([['normal', '/look', 'normal']]);
+  });
+
+  it('passes on photos that come, or are still downloading, while the adapter shuts down', async () => {
+    let finish = () => {};
+    fixture.download.mockImplementationOnce(
+      () => new Promise((resolve) => (finish = () => resolve(Buffer.from('downloading')))),
+    );
+    await receive(normalCopy('downloading'));
+    await vi.advanceTimersByTimeAsync(5000);
+    let stopped = false;
+    const teardown = adapter.teardown().then(() => (stopped = true));
+    await receive(normalCopy('new'));
+    expect(received()).toEqual([['new', 'look', 'new']]);
+    expect(stopped).toBe(false);
+    finish();
+    await teardown;
+    expect(received().slice(1)).toEqual([['downloading', 'look', 'downloading']]);
   });
 
   it('sends a photo that is still waiting when the adapter shuts down', async () => {
